@@ -1,0 +1,3 @@
+trigger_iter,target_pp,action,description
+10,2,shrink,Preemption: PP=4 -> PP=2
+20,4,expand,Recovery: PP=2 -> PP=4

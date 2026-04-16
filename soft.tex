@@ -1,0 +1,481 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{hhline}
+\usepackage{hhline}
+
+% \usepackage{subcaption}
+% \captionsetup[algorithm]{font=small}
+% \captionsetup[figure]{font=small}
+% \captionsetup[table]{font=small}
+% % \captionsetup[subfigure]{font=footnotesize}
+% % \captionsetup[subtable]{font=footnotesize}
+
+% \setlength\abovecaptionskip{3pt}
+% \setlength{\abovedisplayskip}{3pt}
+% \setlength{\belowdisplayskip}{3pt}
+% \setlength{\abovedisplayshortskip}{3pt}
+% \setlength{\belowdisplayshortskip}{3pt}
+% \setlength\textfloatsep{3pt}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{SOFT: Seamless Online Fault Tolerance for Large-Scale LLM Training}
+
+\author{\IEEEauthorblockN{Anonymous Authors}}
+
+\maketitle
+
+\begin{abstract}
+Localized failures are common in large-scale LLM training, but existing systems often handle them through global recovery, turning the loss of a few GPUs into job-wide restart, rollback, and underutilization of healthy resources. We present SOFT, a fault-tolerant system for hybrid-parallel training that eliminates this failure amplification by converting localized GPU faults into bounded online recovery. SOFT integrates three mechanisms: elastic heterogeneous pipelines that reconstruct executable layouts over arbitrary surviving GPUs, in-process topology hot switching that activates the new layout without terminating the job, and a two-stage asynchronous recovery protocol that confines migration and reconstruction to affected ranks while healthy replicas continue training. Experiments show that SOFT delivers faster recovery and higher end-to-end throughput under fluctuating hardware availability. Under the evaluated experimental settings, SOFT improves end-to-end throughput by 1.16--1.84$\times$ over Megatron-LM and 1.26--1.96$\times$ over Oobleck.
+\end{abstract}
+
+\begin{IEEEkeywords}
+fault tolerance, large language models, distributed training, elastic parallelism
+\end{IEEEkeywords}
+
+\section{Introduction}
+%大背景：LLM训练规模急速扩张
+LLM have advanced rapidly in recent years and now deliver strong performance across a broad range of tasks, including language understanding, generation, and code synthesis~\cite{ref2,ref1_2}. Much of this progress has been driven by aggressive scaling in model size, training data, and compute, which has pushed LLM training onto increasingly large distributed clusters~\cite{ref1,ref1_1}. However, as system scale continues to grow, exposure to failure also increases, making reliability an increasingly important concern in large-scale training.
+
+%小背景：LLM训练容错面临严峻挑战，立住真实背景问题“容错”
+At these scales, maintaining stability over long training runs becomes increasingly difficult~\cite{ref3,ref4,ref5,DBLP:conf/usenix/Wu0YYWDYWQZ25}. During Llama~3 training on a 16{,}384 H100 cluster, for instance, interruptions occurred about once every three hours~\cite{ref6,ref10}. OPT-175B training likewise lost up to 178{,}000 GPU hours to a range of hardware and software failures~\cite{ref7}. These cases~\cite{ref21,ref22} suggest that, at ultra scale, fault tolerance is no longer optional: it is needed to handle frequent failures, keep training moving, and limit the overall training cost~\cite{DBLP:journals/corr/abs-2310-10046}.
+
+%现状问题引入，提出中心矛盾：局部故障被放大为全局处理，同时通过数据说明问题严重性
+\textbf{Current fault-tolerant training systems often amplify local GPU faults into job-wide recovery events}~\cite{ref8,ref11,ref24}. For example, in most checkpoint-restart-based frameworks~\cite{DBLP:conf/ccgrid/NicolaeLWBDC20}, even a failure affecting only a few devices forces the entire job to stop, although most GPUs remain operational. Consequently, a localized fault triggers global recovery, requiring checkpoint reload and rollback of training progress. Prior work shows that, in checkpoint-based systems, recovery overhead can consume up to 77\% of total training time~\cite{ref13}, substantially reducing effective throughput.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/fig0.pdf}
+\caption{\textbf{\emph{Failure-amplification mismatch}}: localized faults trigger job-wide restart and rollback under global checkpoint-restart recovery.}
+\label{fig:fig0}
+\vspace{-10pt}
+\end{figure}
+
+%motivation1：同构流水线导致局部故障难以局部处理
+In common DP$\times$PP training~\cite{ref8,ref9}, the model is partitioned into the same pipeline layout and replicated across data-parallel groups; we refer to this organization as \emph{homogeneous pipelines}. This design is efficient when all GPUs are available, but provides limited flexibility for localized recovery after a partial failure. Once a GPU is lost, the remaining devices may no longer satisfy the original replica structure, so the system cannot easily repair only the affected part while leaving the rest unchanged. For example, a 32-GPU job configured as $(DP,PP)=(4,8)$ becomes invalid after one GPU fails, because the remaining 31 GPUs can no longer form four identical 8-GPU replicas. As a result, some ranks must be discarded to satisfy the topology requirements, even though the corresponding GPUs are still healthy. Thus, a physically local failure can force global topology reconfiguration, because the rigid constraints of \emph{homogeneous pipelines} prevent the original parallel structure from being preserved on surviving devices.
+
+%motivation2：静态运行时导致局部故障退化为全局重启
+In many existing systems, communication groups and other runtime state are initialized at job startup and remain bound to the device set available at launch. When a GPU failure changes the set of available devices, the running job often cannot update its runtime state in place without breaking ongoing execution. Instead, the system falls back to stopping the job and rebuilding execution from scratch. As a result, even a local device failure is amplified into a job-wide interruption. This cost becomes especially severe at large scale~\cite{DBLP:journals/corr/abs-2509-03047}, where restarting a training job on 10{,}000 GPUs can introduce delays of tens of minutes~\cite{DBLP:journals/corr/abs-2509-03047,ref_byterobust_sosp25}. Thus, a failure that originates in a small part of the system can escalate into job-wide recovery, because the runtime cannot safely evolve communication and execution state within a live job.
+
+%insight：故障局部处理，进行在线恢复
+Such inefficient fault recovery arises from a fundamental \emph{mismatch in scope}: \textbf{although the physical impact of a fault is usually local, the cost of recovery is often incurred at the scale of the entire training job}, as illustrated in Figure~\ref{fig:fig0}. As a result, a failure affecting only a small subset of GPUs can stall healthy replicas, render otherwise usable resources idle, and trigger job-wide state reconstruction and rollback. This observation leads to a key insight: \textbf{fault tolerance should keep both failure impact and recovery scope local, rather than amplifying local failures into global recovery events.} Doing so requires decoupling the scope of recovery from the scope of the job and enabling \emph{online recovery} within the affected region, so that healthy replicas can continue training while only the failed portion of the system is reconfigured and repaired.
+
+%chanllenage
+Achieving this goal entails two technical challenges. First, after a partial failure, the surviving GPUs no longer conform to the original homogeneous DP$\times$PP layout. The system must therefore derive a new parallel topology over the surviving devices that preserves state locality as much as possible while still sustaining high-throughput training. This is challenging because local recovery is valuable only if the surviving GPUs can continue to be utilized efficiently without reducing training throughput. Second, even with a feasible target layout, localized recovery remains difficult because the distributed runtime binds communication and execution state to the topology fixed at launch. The system must therefore reconfigure runtime state safely and with low latency within a live job, rather than falling back to a job-wide restart. Recovery also cannot remain fast unless state movement and reconstruction are confined to the portion of the system affected by the failure; otherwise, repair again becomes globally blocking and delays healthy replicas.
+
+% SOFT核心思想
+To address these limitations, we present \textbf{\emph{SOFT}}, a fault-tolerant training system that handles localized GPU failures through \textbf{\emph{localized online recovery}} rather than \emph{global restart}~\cite{DBLP:conf/sc/GamellKKCKP14}. \textbf{The key idea of SOFT is to decouple the scope of recovery from that of the training job.} Instead of stopping and rebuilding the entire job after a local fault, SOFT preserves progress on healthy resources and confines reconfiguration and state repair to the affected region. To realize this design, SOFT is built on two key mechanisms. The first is \textbf{\emph{heterogeneous post-failure execution}}, enabled by elastic heterogeneous pipelines that form feasible layouts over arbitrary surviving GPUs. The second is \textbf{\emph{bounded in-process transition with localized repair}}, enabled by in-process topology hot switching and asynchronous localized recovery, which safely materialize and activate the new topology at iteration boundaries without process relaunch. Together, these mechanisms allow runtime structures to be updated in process and restrict repair to the affected ranks while preserving progress on healthy replicas.
+
+%总结贡献点
+In short, this paper makes the following contributions:
+\begin{itemize}
+\item We introduce \textbf{\emph{localized online recovery}} as a design principle for hybrid-parallel training, under which failures are confined to the affected region and repaired in place rather than escalated into job-wide restart-style recovery.
+
+\item We develop the core technical mechanisms of SOFT: \emph{elastic heterogeneous pipelines}, \emph{in-process topology hot switching}, and \emph{localized asynchronous recovery}.
+
+\item We implement SOFT on top of Megatron-LM. Across experiments with periodic failures, SOFT improves end-to-end throughput by up to \textbf{1.84$\times$} over Megatron-LM and by up to \textbf{1.96$\times$} over Oobleck, while also reducing recovery overhead and preserving post-failure execution.
+\end{itemize}
+
+
+\section{Background and Related Work}
+\subsection{Hybrid Parallelism}
+Large-scale LLM training typically combines data parallelism (DP), tensor parallelism (TP), and pipeline parallelism (PP). DP synchronizes gradients across model replicas~\cite{ref16,akiba2017extremelylargeminibatchsgd}, TP shards intra-layer computation~\cite{ref17}, and PP partitions the model into pipeline stages across devices~\cite{ref18,ref19}. Modern systems such as Megatron-LM~\cite{ref17}, DeepSpeed~\cite{ref9}, and Alpa~\cite{DBLP:conf/osdi/ZhengLZZCHWXZXG22} compose these dimensions into hybrid parallel training. In this paper, we focus on the DP$\times$PP setting, which is the primary scope of our design: our mechanisms localize state repair across data-parallel replicas and confine post-failure reconfiguration to the affected replicas. 
+
+\subsection{Fault Tolerance in Distributed DNN Training}
+Existing fault-tolerance strategies for distributed DNN training mainly follow two directions. A traditional approach relies on hot spares to shorten recovery time by reserving backup resources in advance~\cite{ref14}, but this strategy becomes increasingly costly as model scale and failure frequency increase. For example, training a 530B-parameter GPT model requires 280 spare GPUs, adding an extra cost of 11\%~\cite{ref8}. To avoid this overhead, recent systems have increasingly shifted toward elastic training on the maximum surviving resource subset. Under partial failures, these systems continue training with the remaining resources and seek to bound the recovery window through topology adaptation and state restoration. This shift removes the dependence on costly spare capacity and provides a more scalable direction for fault tolerance at large scale. Within this elastic-training paradigm, existing systems can be further grouped into three categories according to how they restore execution and adapt to resource changes.
+
+The first category is checkpoint-based, restart-oriented recovery~\cite{DBLP:conf/eurosys/HuangNJJGLWLZW25,DBLP:conf/icpp/WangZZY00X25}. Most hybrid-parallel training systems in this category are designed for high-throughput execution under a fixed parallel configuration, and failures are typically handled by rolling back to a checkpoint and restarting execution. More flexible variants refine this design with finer-grained checkpointing, which allows recovery under certain changed DP or PP layouts and thereby supports limited topology morphing when resource availability changes.
+
+The second category relies on redundancy mechanisms to support online recovery, thereby reducing rollback and interruption time. Bamboo~\cite{ref13} uses redundant computation within pipeline bubbles to provide fast failure recovery, while ReCycle~\cite{ref_recycle} reroutes micro-batches to data-parallel peers and adapts the pipeline schedule to sustain execution after failures.
+
+The third category moves toward elastic execution under failures. Oobleck~\cite{ref12} represents this direction by precomputing heterogeneous pipeline templates and reinstantiating pipelines from these templates, thereby enabling restart-free recovery while improving post-failure resource utilization.
+
+\subsection{Limitations of Existing Research}
+Checkpoint-based approaches remain constrained by rollback-based, offline recovery, in which failures are handled by restoring a checkpoint and restarting execution. Some frameworks improve adaptability to resource changes through more flexible checkpointing designs. For example, the distributed checkpointing mechanism in Megatron supports recovery under changed parallel configurations, while Varuna~\cite{ref11} employs layer-wise checkpoints to resume execution under changed DP or PP layouts. Nevertheless, these methods still follow an offline restart path rather than an online in-place transition and therefore continue to incur substantial interruption overhead.
+
+Redundancy-based approaches support online recovery, but their main limitation is the additional steady-state overhead during normal execution, including the extra computation, memory usage, and communication cost required to maintain redundant resources. As a result, these methods improve failure responsiveness, but do so at the expense of failure-free efficiency during steady-state training.
+
+Elastic approaches such as Oobleck~\cite{ref12} remain constrained by template-based heterogeneity: reconfiguration is limited to a finite set of precomputed pipeline layouts, which narrows the strategy space under resource changes. Moreover, because heterogeneity is represented only at the template level rather than supported by fine-grained runtime mechanisms for heterogeneous execution, these approaches can incur additional coordination overhead across pipelines.
+
+Overall, as summarized in Table~\ref{tab:comparison}, existing systems cover only part of the design space. None simultaneously provides high throughput, low-overhead online recovery, and flexible topology reconfiguration, leaving a clear gap for large-scale LLM training under frequent partial failures.
+
+\begin{table}[t]
+\caption{Qualitative comparison of representative fault-tolerant training systems along four key capabilities: restart-free recovery, topology reconfiguration, heterogeneous topology support, and localized state repair.}
+\label{tab:comparison}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcccc@{}}
+\toprule
+System & \shortstack[c]{Restart-Free\\Recovery} & \shortstack[c]{Topology\\Reconfiguration} & \shortstack[c]{Heterogeneous\\Topology} & \shortstack[c]{Localized\\State Repair} \\
+\midrule
+Megatron-LM & $\times$ & Partial & $\times$ & $\times$ \\
+Varuna & $\times$ & Partial & $\times$ & $\times$ \\
+Bamboo & $\checkmark$ & $\times$ & $\times$ & $\times$ \\
+ReCycle & $\checkmark$ & $\times$ & $\times$ & $\times$ \\
+Oobleck & $\checkmark$ & Partial & $\checkmark$ & $\times$ \\
+SOFT & $\checkmark$ & $\checkmark$ & $\checkmark$ & $\checkmark$ \\
+\bottomrule
+\end{tabular*}
+\vspace{-15pt}
+\end{table}
+
+\section{Bottleneck Analysis and Design}
+
+% 观察到两个问题,统一由Failure Amplification统领
+\subsection{Failure Amplification in Existing Systems}
+
+The core problem in fault-tolerant hybrid-parallel training is failure amplification: many failures affect only a small subset of GPUs, yet existing systems often handle them as job-wide recovery events. At the structural level, this mismatch arises from the failure to preserve locality in both execution topology and runtime recovery.
+
+%第一个问题：同构拓扑布局
+The first source of amplification lies in homogeneous DP$\times$PP organization. In systems such as Megatron and DeepSpeed~\cite{ref8,ref9}, data-parallel replicas typically share identical pipeline depth, stage placement, and execution structure. Although this layout is efficient during steady-state training, it becomes restrictive once failures render the surviving GPU set irregular. After a partial failure, the original factorization may no longer remain executable on the remaining resources. Maintaining homogeneity then often requires either leaving additional healthy GPUs unused or extending reconfiguration beyond the failed region. As shown in Figure~\ref{fig:failure}, a fault that affects only a few GPUs can therefore disrupt otherwise healthy ranks. Homogeneous pipelines thus convert local resource loss into topology-wide disruption.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/fig1.pdf}
+\caption{Homogeneous Recovery Constraints After a Single-GPU Failure. Top: the 32-GPU configuration with $DP=4$ and $PP=8$ becomes invalid after a single GPU failure. Middle: removing one replica yields a valid configuration but wastes 7 healthy GPUs. Bottom: reconfiguring globally to $DP=5$ and $PP=6$ still leaves one GPU unused and requires state migration.}
+\label{fig:failure}
+\vspace{-10pt}
+\end{figure}
+
+%第二个问题：全局故障恢复（checkpoint与一般在线恢复都存在）
+The second source of amplification lies in launch-bound runtime recovery. In many existing systems~\cite{torchelastic}, rank roles, communication groups, and execution contexts are instantiated for the topology fixed at launch and cannot be safely updated in place after a failure. As a result, topology changes often revert to restart-style recovery rather than a bounded in-process transition, as illustrated in Figure~\ref{fig:recovery_overhead}(a). This design also places state restoration on the global critical path: even when only a subset of ranks loses state, healthy replicas still cannot make progress if restoration remains globally serialized, regardless of whether state is recovered from checkpoints or through online migration and rebuild. Local faults are therefore amplified into job-wide downtime by both launch-bound runtime state and globally blocking restoration.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/fig2.pdf}
+\caption{Comparison of Stop-and-Restart and Localized Online Recovery in Distributed Training. (a) Stop-and-Restart reloads the checkpoint and performs a global restart. (b) Localized recovery performs an online topology switch, overlaps state migration with training, and completes with a merge commit.}
+\label{fig:recovery_overhead}
+\vspace{-15pt}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig/fig3.pdf}
+\caption{SOFT system overview with Manager--Agent--Trainer architecture.}
+\label{fig:system_overview}
+\vspace{-15pt}
+\end{figure*}
+
+% 两个问题motivate到一个核心目标：Localized Online Recovery
+\subsection{Design Goal: Localized Online Recovery}
+These limitations motivate a unified goal: localized online recovery, as illustrated in Figure~\ref{fig:recovery_overhead}(b). Rather than treating a partial failure as a full-job restart event, the system should preserve progress on healthy resources, reconstruct execution over the exact subset of surviving GPUs, and confine repair to the affected region. The objective is not merely to reduce checkpoint overhead, but to prevent local faults from escalating into topology-wide and runtime-wide disruption.
+
+Achieving this goal requires two tightly coupled capabilities: locality-preserving execution on irregular surviving resources and bounded in-process transition with localized repair. First, the system should decouple post-failure execution from a rigid homogeneous topology. Because partial failures can leave an irregular set of surviving GPUs, different replicas may need to operate with different pipeline depths and layer partitions. The design goal is therefore to allow different surviving replicas to use different pipeline lengths and layer partitions after a failure, so that recovery remains confined to the affected region rather than propagating to the entire job. Such heterogeneous execution must still remain efficient and semantically correct across replicas. Second, the system should support bounded in-process reconfiguration rather than reverting to restart-style recovery. Once a new post-failure topology has been determined, the runtime should be able to evolve communication and execution state safely within the live job while preserving progress on healthy resources. The goal is also to confine state restoration to the affected region, so that healthy replicas can continue training while migration and repair proceed concurrently.
+
+
+
+% 实现这个目标的技术挑战，对应下文两个主要技术
+\subsection{Technical Challenges}
+
+Translating these tightly coupled mechanisms into a practical system gives rise to two technical challenges.
+
+The first challenge is to support correct and efficient execution over heterogeneous post-failure pipelines while preserving locality~\cite{DBLP:conf/usenix/ParkYYNLCNC20,DBLP:journals/pacmmod/LiFGLWNWZNC25}. This challenge has three closely related aspects. First, the system must construct a runnable topology over the surviving resources while maximizing locality of model and optimizer state; otherwise, even a local topology change can degenerate into large-scale migration. Second, once replicas differ in pipeline depth or stage placement, the assumptions of homogeneous execution no longer hold, since pipeline schedules become replica-specific and gradients can no longer be synchronized through fixed stage-aligned groups. Third, the system must preserve correct global update semantics when microbatch counts vary across replicas. SOFT addresses these issues through adaptive topology synthesis, fine-grained runtime decoupling, and strict normalization.
+
+The second challenge is to realize bounded online transition and localized repair within a live distributed runtime~\cite{DBLP:journals/corr/abs-2602-00277}. This challenge also has three closely related aspects. First, even with a feasible heterogeneous target topology, the system must still update communication groups, rank mappings, and runtime state without restarting the job. Second, once layer ownership changes under the new topology, the system must derive a recovery plan that determines which ranks can directly retain local state, which ranks require repair, and whether restoration can proceed locally or must rely on migration, while minimizing unnecessary state movement. Third, recovery remains ineffective if the resulting restoration path is globally blocking, since healthy pipelines would still be stalled by repair work outside the affected region. SOFT addresses these issues through dynamic topology hot switching, migration planning, and asynchronous localized recovery.
+
+\section{SOFT Architecture}
+
+As shown in Figure~\ref{fig:system_overview}, SOFT separates fault handling from the normal training path, so that a local failure leads to an in-process recovery procedure rather than a global restart. To support this design, SOFT adopts a Manager-Agent-Trainer (MAT) architecture. In this architecture, the Manager provides global coordination, each Agent relays control decisions for its associated rank, and Trainers execute GPU-side training tasks. During normal execution, Trainers follow the regular training loop, while the control plane remains outside the critical path of training. When a failure occurs, the control plane takes over recovery coordination.
+
+During steady-state execution, the training fast path remains entirely in the data plane. Trainers perform per-step computation and communication without any central component participating in scheduling or synchronization, thereby avoiding a control bottleneck in normal training and preserving failure-free efficiency. At the same time, each Agent maintains a persistent connection to the Manager and monitors the liveness of its associated Trainer, so that failures can be detected promptly without interfering with the normal training path.
+
+Once one or more ranks are confirmed to have failed, SOFT enters recovery. The Manager collects failure information, updates the set of surviving ranks, and computes a reconfiguration plan for the remaining resources. This plan specifies the new parallel topology, a rank remapping strategy that preserves existing execution roles whenever possible to maximize state reuse, and the required recovery actions. The Manager then sends this plan to the affected ranks, and the Agent attached to each rank forwards the control commands and triggers the required local recovery steps.
+
+After receiving the reconfiguration command, SOFT first switches to a healthy topology, allowing training to resume on the surviving pipelines without terminating the process. Each surviving rank then derives its local migration plan from the global reconfiguration result. SOFT next enters Two-Stage Asynchronous Recovery, in which state migration and repair proceed concurrently with training under the healthy topology, thereby avoiding additional global blocking. As a result, recovery and training make progress simultaneously rather than blocking each other. After the asynchronous recovery phase is complete, the Manager triggers a lightweight synchronization so that all surviving ranks rejoin the finalized topology at an iteration boundary and resume normal training.
+
+This design unifies global coordination, per-rank control, and GPU-side execution within a single recovery path during fault handling. Under this design, SOFT preserves the standard training interface of Megatron-LM: users still launch training through Trainers in the usual way, while failure detection, topology change, and state recovery are handled transparently below the user-visible training loop.
+
+
+\section{Elastic Heterogeneous Pipelines}
+
+\subsection{Adaptive Heterogeneous Topology Synthesis}
+
+To exploit survivors effectively, SOFT jointly optimizes the target topology and the rank remapping used for the transition. The target topology is designed to maintain balanced steady-state throughput under irregular resource availability, while the remapping policy is designed to maximize direct state reuse and thus reduce migration overhead during switching, as shown in Algorithm~\ref{alg:hetero_schedule_map}.
+
+Given the currently available resources and parallelism constraints, including a minimum pipeline depth required to keep the per-rank model partition within device memory limits, SOFT first determines the number of DP replicas to instantiate and then assigns a pipeline depth to each replica. Rather than allowing a small number of excessively deep pipelines to dominate end-to-end throughput, SOFT uses a remainder-balanced partitioning heuristic to keep replica depths nearly uniform. Specifically, let $N_{\mathrm{total}}$ denote the number of available ranks assigned to pipeline execution, and let $N_{\mathrm{pipelines}}$ denote the number of DP replicas to construct. SOFT sets the base depth as
+\[
+B=\left\lfloor \frac{N_{\mathrm{total}}}{N_{\mathrm{pipelines}}} \right\rfloor,
+\qquad
+R=N_{\mathrm{total}} \bmod N_{\mathrm{pipelines}}.
+\]
+It then assigns depth $B+1$ to the first $R$ replicas and depth $B$ to the remaining replicas. As a result, the depths of any two replicas differ by at most one. This bounded imbalance provides a low-cost heuristic for reducing throughput skew across heterogeneous pipelines while satisfying the available resource budget. Combined with the cost-weighted microbatch allocation described later, this bounded-depth construction reduces residual straggler effects by matching the workload assigned to each replica to its effective pipeline capacity.
+
+After synthesizing the new topology, SOFT computes a remapping from old ranks to new ranks that preserves state whenever possible. Migration overhead is dominated by the movement of parameters and optimizer states, and arbitrary remapping can easily transform a local reconfiguration into a large all-to-all transfer. To avoid this outcome, SOFT represents each rank with a role signature $(\mathrm{stage\_idx},\,\mathrm{pipeline\_length})$ and prioritizes mappings that preserve identical roles across the old and new topologies. Under this policy, survivor ranks whose role signatures remain unchanged can retain their local state, while only role-changing ranks are assigned to reconstruction. This remapping concentrates migration work on a small subset of ranks and reduces state transfer during hot switching.
+
+Finally, SOFT derives a repair set $\mathcal{R}$ by collecting the new ranks whose assigned roles differ from their pre-switch roles. This information is passed to the subsequent asynchronous recovery stage, enabling a failure that would otherwise trigger job-wide recovery to be handled as localized recovery on only the repair ranks.
+
+\begin{algorithm}[t]
+\caption{Adaptive Topology Synthesis}
+\label{alg:hetero_schedule_map}
+\small
+\begin{algorithmic}[1]
+\Require old topology $\texttt{stages\_old}$, dead-rank set $\texttt{dead}$
+\Require minimum pipeline depth $s_{\min}$, weight model $\omega(\cdot)$
+\Ensure new topology $\texttt{stages\_new}$, microbatch allocation $\mathbf{m}$, remapping $\pi$, repair set $\mathcal{R}$
+
+\State $\mathcal{S} \gets \{0,\dots,N_{\mathrm{old}}-1\}\setminus \texttt{dead}$ \Comment{surviving ranks}
+\State $N \gets |\mathcal{S}|$, \quad $N_{\mathrm{pipelines}}^{\mathrm{new}} \gets \max\{1,\lfloor N/s_{\min}\rfloor\}$
+\State $\texttt{stages\_new} \gets \textsc{BalancedSplit}(N, N_{\mathrm{pipelines}}^{\mathrm{new}})$
+
+\For{$i \gets 0$ to $N_{\mathrm{pipelines}}^{\mathrm{new}}-1$}
+    \State $w_i \gets \omega(\texttt{stages\_new}[i])$
+\EndFor
+\State $\mathbf{m} \gets \textsc{AllocateByWeight}(\{w_i\}_{i=0}^{N_{\mathrm{pipelines}}^{\mathrm{new}}-1})$
+
+\State $\mathcal{G}_{\mathrm{old}} \gets \textsc{GroupByRole}(\mathcal{S}, \texttt{stages\_old})$
+\State $\mathcal{G}_{\mathrm{new}} \gets \textsc{GroupByRole}(\{0,\dots,N-1\}, \texttt{stages\_new})$
+\State $\pi \gets \emptyset$
+
+\ForAll{role $\rho$ in $\mathcal{G}_{\mathrm{old}} \cup \mathcal{G}_{\mathrm{new}}$}
+    \State $\pi \gets \pi \cup \textsc{MatchSameRole}(\mathcal{G}_{\mathrm{old}}[\rho], \mathcal{G}_{\mathrm{new}}[\rho])$
+\EndFor
+
+\State $(\mathcal{S}_{\mathrm{rem}}, \mathcal{N}_{\mathrm{rem}}) \gets \textsc{Unmatched}(\mathcal{G}_{\mathrm{old}}, \mathcal{G}_{\mathrm{new}})$
+\State $\pi \gets \pi \cup \textsc{PairRemaining}(\mathcal{S}_{\mathrm{rem}}, \mathcal{N}_{\mathrm{rem}})$
+
+\State $\mathcal{R} \gets \emptyset$
+\ForAll{$r \in \mathrm{dom}(\pi)$}
+    \If{$\textsc{Role}_{\mathrm{old}}(r) \neq \textsc{Role}_{\mathrm{new}}(\pi[r])$}
+        \State $\mathcal{R} \gets \mathcal{R} \cup \{\pi[r]\}$
+    \EndIf
+\EndFor
+
+\State \Return $\texttt{stages\_new}, \mathbf{m}, \pi, \mathcal{R}$
+\end{algorithmic}
+\end{algorithm}
+
+
+\subsection{Runtime Support for Heterogeneous Execution}
+Heterogeneous PP breaks the globally aligned execution structure assumed by homogeneous PP. Different pipeline depths induce replica-specific execution rhythms, so cross-replica coupling of pipeline P2P would turn local skew into global dependencies. Meanwhile, layer placements may differ across replicas, making fixed stage-based DDP groups unable to correctly reduce the same parameters. SOFT resolves these mismatches through replica-local autonomous scheduling and Dynamic Sync Buckets.
+
+Replica-local autonomous scheduling decouples pipeline execution across replicas. Each replica runs its own 1F1B schedule, with activations and gradients exchanged only between adjacent ranks within the same replica. This removes cross-replica timing dependencies and allows replicas to progress asynchronously without communication matching hazards.
+
+Dynamic Sync Buckets preserve parameter consistency by aligning synchronization with the minimum contiguous layer intervals induced by all replica partitions, as illustrated in Figure~\ref{fig:dynamic_sync_buckets}. Recall that the model has $N$ layers and the set of replicas is $R$. Let $B_r$ denote the set of layer boundaries induced by replica $r$. Merging, sorting, and deduplicating these boundaries yields the global boundary set
+\[
+\begin{aligned}
+K &= \mathrm{unique\_sort}\Big(\bigcup_{r\in R} B_r\Big)=\{k_0,\dots,k_n\},\\
+0 &= k_0<\cdots<k_n=N,
+\end{aligned}
+\]
+which defines a set of non-overlapping minimal intervals, referred to as sync buckets, $[k_j,k_{j+1})$. This design avoids the fine-grained fragmentation of layer-wise synchronization. Rather than treating each layer as a separate synchronization unit, SOFT groups adjacent layers with the same ownership pattern across replicas into a single sync bucket, thereby reducing the number of reductions and the resulting launch and process-group overhead. For each bucket $j$, let $\mathrm{owner}_r(j)$ denote the physical rank in replica $r$ that owns this interval, and define the owner set as
+\[
+O_j=\{\mathrm{owner}_r(j)\mid r\in R\}.
+\]
+SOFT materializes one process group for each distinct owner set and reuses it across all buckets that share the same ownership pattern. When the gradients of a bucket become ready, SOFT launches a reduction over the corresponding owner group. Because each bucket is the minimal interval over which ownership is aligned across replicas, the gradients of every parameter are reduced exactly across the ranks that hold that parameter, thereby preserving update equivalence under heterogeneous placement.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/fig4.pdf}
+\caption{Dynamic Sync Buckets. Replica boundaries are merged into minimal layer intervals, and each interval is reduced over its owner set.}
+\label{fig:dynamic_sync_buckets}
+\vspace{-10pt}
+\end{figure}
+
+\subsection{Load Balancing and Correct Update Semantics}
+
+In heterogeneous pipelines, replicas with different pipeline lengths can exhibit different throughput. As a result, replica-local scheduling alone is insufficient to eliminate stragglers, because disparity in pipeline length can still lead to step-time imbalance across replicas. SOFT addresses this problem through cost-weighted microbatch allocation. As shown in Algorithm~\ref{alg:hetero_schedule_map}, SOFT uses offline profiling to estimate the relative throughput of different pipeline depths, derives per-replica weights from these measurements, and allocates microbatches in proportion to the resulting weights so that replicas with higher effective throughput are assigned more work.
+
+However, once load balancing assigns different microbatch counts $m_r$ to different replicas, standard equal-weight data-parallel averaging is no longer semantically correct. Assume that all replicas use the same microbatch size, and let replica $r$ process $m_r$ microbatches in one step. Let $g_{r,t}$ denote the gradient of the $t$-th microbatch on replica $r$. The standard local computation forms the replica-local average
+\[
+\bar{g}_r=\frac{1}{m_r}\sum_{t=1}^{m_r} g_{r,t}.
+\]
+If replicas then apply naive equal-weight averaging across $N_{\mathrm{rep}}$ replicas, e.g., by all-reduce followed by division by $N_{\mathrm{rep}}$, the resulting gradient becomes
+\[
+g_{\mathrm{naive}}=\frac{1}{N_{\mathrm{rep}}}\sum_{r=1}^{N_{\mathrm{rep}}}\bar{g}_r
+= \frac{1}{N_{\mathrm{rep}}}\sum_{r=1}^{N_{\mathrm{rep}}}\frac{1}{m_r}\sum_{t=1}^{m_r} g_{r,t}.
+\]
+When $m_r$ differs across replicas, $g_{\mathrm{naive}}$ assigns equal weight to each replica rather than equal weight to each processed microbatch. This changes the effective normalization and breaks equivalence to the standard global-average update over all microbatches. Oobleck does not provide a corresponding weighted normalization rule for heterogeneous microbatch allocation and therefore does not preserve strict semantic equivalence of the update.
+
+To recover strict update equivalence, SOFT performs microbatch-count-weighted reduction. It first converts each local average back to a local sum:
+\[
+s_r=m_r\cdot \bar{g}_r=\sum_{t=1}^{m_r} g_{r,t}.
+\]
+It then all-reduces $\{s_r\}$ across replicas and normalizes by the total microbatch count $M_{\mathrm{tot}}=\sum_{r=1}^{N_{\mathrm{rep}}} m_r$:
+\[
+g=\frac{1}{M_{\mathrm{tot}}}\sum_{r=1}^{N_{\mathrm{rep}}} s_r
+=\frac{1}{M_{\mathrm{tot}}}\sum_{r=1}^{N_{\mathrm{rep}}}\sum_{t=1}^{m_r} g_{r,t}.
+\]
+This expression is exactly the global average over all processed microbatches and is therefore mathematically equivalent to the standard homogeneous data-parallel update under equal microbatch size. In implementation, each replica still computes $\bar{g}_r$ locally, rescales gradients by $m_r$ before cross-replica reduction, and divides by $M_{\mathrm{tot}}$ after reduction. This design preserves strict update semantics even under heterogeneous topology and load allocation.
+
+\section{Dynamic Topology Hot Switching and Asynchronous Recovery}
+
+\subsection{Dual-Topology}
+Static frameworks such as Megatron bind communication groups and runtime state to a single topology created at launch, so they cannot safely replace that topology inside a live job. SOFT addresses this limitation with a dual-version runtime that allows the current topology and a target topology to coexist temporarily during reconfiguration. The Topology Registry maintains the versioned specification of each topology, including its parallel topology and structural parameters, while the Runtime Manager instantiates and manages the corresponding runtime context, such as communication groups. For planned, non-fault reconfigurations, SOFT can prepare the target runtime context in the background before activation. In fault-triggered recovery, however, the target topology cannot be prepared in advance because failures are inherently unpredictable, so this preparation is not overlapped with normal training. This design ensures that no training iteration spans two topology versions and that recovery discards at most the in-flight work of the current iteration. As a result, SOFT turns topology reconfiguration from restart-and-rebuild into a bounded in-process transition.
+
+After the switch, immediately destroying communication groups and device-memory objects from the old topology can trigger global synchronization in the underlying communication library, thereby blocking the critical path and reducing steady-state throughput. SOFT avoids this cost with deferred cleanup: the commit step only activates the new topology and redirects runtime state, while obsolete resources are queued and released asynchronously later on a non-critical path, such as background threads or natural overlap windows.
+
+\subsection{Migration Planner}
+
+Once the target topology is fixed, SOFT invokes a migration planner to translate changes in state ownership between the old and new layouts into an executable recovery plan. The planner classifies ranks as \textit{donor} or \textit{repair} according to whether they hold the model and optimizer state required by the target assignment, and then chooses between \textit{local recovery} and \textit{migration recovery}, as illustrated in Figure~\ref{fig:async_recovery_protocol}. Local recovery applies when the repair group collectively retains all state needed by the target topology, so recovery can be completed entirely within the repair side. Migration recovery is used when some required state is absent from the repair group and must be imported from surviving donors. The planner output specifies the recovery mode together with the donor--repair relationships and the per-layer transfer metadata needed by the asynchronous recovery protocol.
+
+Under migration recovery, the planner further derives the concrete transfer schedule with two goals: minimizing direct donor participation and balancing transfer load across senders. It first creates donor-to-repair transfers that seed missing state to repair ranks with no alternative source. After this initial import, the newly populated repair ranks are incorporated as secondary sources, and the planner generates the remaining repair-side redistribution tasks to propagate state to other repair ranks. Donor selection in the seeding stage uses a load-aware policy that accounts for both transfer volume and task count, avoiding concentration on a small subset of donors. Because planning is distributed across ranks and each rank considers only its locally owned layers, this procedure remains lightweight and scalable as the system grows.
+
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/fig5.pdf}
+\caption{Recovery-role classification and recovery-mode selection}
+\label{fig:async_recovery_protocol}
+\vspace{-10pt}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{fig/figexp0}
+\caption{End-to-end throughput under periodic failures for GPT-3 1.3B, 2.7B, and 6.7B across different failure-free intervals. Parenthesized numbers above baseline bars indicate SOFT's speedup over the corresponding baseline.}
+\label{fig:e2e_throughput}
+\vspace{-15pt}
+\end{figure*}
+
+\subsection{Two-Stage Asynchronous Recovery}
+
+If online recovery still requires global downtime until state transfer and topology reconstruction both complete, then healthy pipelines remain idle, and the system merely replaces restart overhead with another form of blocking recovery~\cite{DBLP:conf/ftxs/BouteillerB22}. To avoid placing local repair on the global critical path, SOFT minimizes disruption through a two-stage asynchronous recovery protocol that decouples continued training on healthy pipelines from state recovery of the damaged pipeline, thereby overlapping migration with training computation.
+
+In Stage~1, only donor and repair ranks participate in point-to-point migration. Each donor rank sends only the parameter shards and optimizer state missing from the target pipeline. Crucially, donor-side release is decoupled from repair-side completion. Once a donor rank finishes all assigned outbound transfers, it reports \texttt{donor\_migration\_done}, exits the migration context, and becomes eligible to resume training immediately. SOFT then forms a temporary data-parallel domain over the healthy portion of the system, including donor ranks that have completed their outbound transfers. This early release allows healthy pipelines to resume training without waiting for repair-side rebuild, confining migration-induced interruption to a short non-critical window.
+
+In Stage~2, only repair ranks remain on the recovery path. While the rest of the healthy system continues normal training, repair ranks locally reconstruct the target pipeline under the new topology, including parameter redistribution, optimizer-state restoration, and execution-context re-establishment. Because this rebuild phase does not involve donor ranks after their transfers complete, its cost is largely hidden behind continued training progress elsewhere in the system. Thus, the high-cost portion of recovery shifts from a globally visible stall to a repair-local background operation.
+
+At the next iteration boundary after repair ranks become ready, Manager issues \texttt{MERGE\_COMMIT}, and all surviving ranks perform a short synchronization to rejoin standard collective training under the committed topology.
+
+When the planner selects local recovery, the protocol follows the same high-level structure but skips Stage~1 entirely, because no donor-side import path is required. The topology then proceeds directly to repair-local reconstruction in Stage~2 and later rejoins through the same merge mechanism.
+
+Migration recovery introduces a transient catch-up problem because repair ranks may reconstruct state from a point that lags behind the most recent progress of healthy ranks. A strictly synchronized design could eliminate this lag by pausing healthy pipelines, but this would turn a local recovery event into cluster-wide blocking. SOFT instead adopts a bounded-lag design that favors localized progress and a bounded recovery scope over strict synchrony during the recovery window. In our implementation, online migration recovery usually completes within a single training iteration, so the lag is typically bounded by at most one gradient update step. We treat this bounded divergence as a deliberate systems tradeoff that removes recovery from the global critical path~\cite{DBLP:journals/corr/abs-2602-00277,DBLP:conf/sc/LiXYSZRLJLLLQ23}.
+
+
+
+\section{Evaluation}
+In this section, we evaluate SOFT against representative state-of-the-art training systems from industry and academia, with Megatron-LM and Oobleck as strong baselines. Results show that SOFT consistently improves end-to-end training efficiency and recovery performance by avoiding restart-style recovery and utilizing heterogeneous surviving resources more effectively. We further analyze these gains through post-failure steady-state throughput, recovery latency, ablation results, and the scalability of reconfiguration planning.
+
+
+
+\subsection{Experimental Setup}
+\textbf{Cluster setup.} All experiments are conducted on a dedicated NVIDIA A100 (40~GB) cluster. Each node is equipped with four GPUs connected via PCIe, and inter-node communication uses a 100~Gb/s RoCE network.
+
+\textbf{Workloads.} We evaluate SOFT on three GPT-3 models: 1.3B, 2.7B, and 6.7B parameters. For all workloads, we use a context length of 1024 and a global batch size of 512.
+
+\textbf{Baselines.} We compare SOFT with Megatron-LM and Oobleck as representative baselines for two different recovery paradigms. Megatron-LM represents the stop-and-restart paradigm and uses Megatron Distributed Checkpointing with asynchronous checkpointing enabled and a checkpoint interval of 10 iterations. Oobleck represents the online recovery paradigm, and we use its current open-source implementation built on the Colossal-AI backend. When a baseline cannot directly execute its post-failure configuration, we switch it to a feasible post-failure configuration and exclude manual intervention time from the reported results. This applies to Megatron-LM when the original parallel configuration or checkpoint layout becomes infeasible after failure, and to Oobleck when the generated reconfiguration plan cannot be executed by the current backend.
+
+\subsection{End-to-End Throughput Under Periodic Failures}
+
+For the end-to-end evaluation, we inject a progressive failure sequence every 15, 30, or 60 minutes to emulate different failure frequencies. In each sequence, failures are introduced cumulatively until the fourth affected rank is preempted. Figure~\ref{fig:e2e_throughput} shows that SOFT achieves the highest end-to-end throughput across all model scales and failure intervals. The throughput advantage ranges from 1.26$\times$ to 1.96$\times$ over Oobleck and from 1.16$\times$ to 1.84$\times$ over Megatron-LM.
+
+
+As the interval between failure injections decreases from 60 minutes to 15 minutes, SOFT exhibits different trends against the two baselines. Compared with Megatron-LM, the advantage of SOFT becomes larger accordingly. The increase is most pronounced on GPT-3 6.7B, where the gap grows from 1.62$\times$ to 1.77$\times$. This trend is consistent with the higher cumulative cost of restart-and-rollback recovery under frequent failures. By contrast, the advantage of SOFT over Oobleck varies much less across settings because both systems avoid rollback-based recovery. At the same time, SOFT consistently delivers higher end-to-end throughput than Oobleck under all settings, indicating that the gain cannot be attributed to the recovery mode alone. This result is consistent with more efficient execution under heterogeneous post-failure topologies, which is examined more directly in the post-failure throughput analysis that follows.
+
+
+\subsection{System Performance Under GPU Failures}
+
+End-to-end throughput under failures depends on two factors: post-reconfiguration steady-state execution throughput and the recovery latency of each failure event. We next examine post-failure steady-state throughput and then report recovery latency separately.
+
+\subsubsection{Post-Failure Steady-State Throughput}
+
+We isolate post-failure steady-state throughput by measuring the normalized execution throughput after recovery has completed, excluding the recovery interval itself. All throughput values are normalized to the throughput of SOFT under the same model and failure setting. As shown in Figure~\ref{fig:gpu_failure_efficiency}, SOFT achieves the highest post-failure throughput in all evaluated settings, indicating higher steady-state training efficiency after failure-induced reconfiguration.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{fig/figexp1}
+\caption{Post-failure steady-state throughput of SOFT, Megatron-LM, and Oobleck, normalized to SOFT under the same model and failure setting, across GPT-3 1.3B, 2.7B, and 6.7B models.}
+\label{fig:gpu_failure_efficiency}
+\vspace{-10pt}
+\end{figure}
+
+Compared with Megatron-LM, SOFT maintains a stable advantage across all three model scales. This gap is consistent with differences in the executable topologies after failure. After a failure, Megatron-LM typically must reconstruct a topology that satisfies the constraints of checkpoint loading and parallel execution, which can prevent full utilization of the surviving resources. Compared with Oobleck, SOFT shows a more pronounced advantage because the gap arises mainly from post-failure execution efficiency rather than from the recovery mode. The support of Oobleck for heterogeneity is largely limited to the generation of heterogeneous pipeline templates. Although Oobleck can construct heterogeneous post-failure layouts, their execution relies on the Colossal-AI backend, which is not specifically optimized for heterogeneous pipelines. This limitation leads to higher communication and synchronization overhead and, in turn, to lower steady-state throughput after recovery. Overall, these results show that SOFT benefits from both better post-failure resource retention and more efficient execution under heterogeneous topologies.
+
+\subsubsection{Recovery Latency}
+Across model scales, we measure the end-to-end recovery time of a single failure event, from fault injection to resumed execution. For Megatron-LM, the reported recovery time includes rollback overhead, and faults occur at naturally occurring offsets relative to the latest checkpoint during normal training rather than at artificially selected checkpoint phases. For Oobleck, we do not report recovery time for scenarios where the reconfiguration plans generated by Oobleck cannot be executed by the backend.
+
+The results are shown in Figure~\ref{fig:recovery_latency}. SOFT consistently achieves substantially lower recovery latency than Megatron-LM across all three model scales, and the gap widens as model size increases. This trend is consistent with the higher checkpoint loading I/O cost and rollback overhead incurred by larger models. On GPT-3 1.3B, SOFT and Oobleck show comparable recovery latency. At larger scales, however, Oobleck cannot correctly recover online because of backend limitations.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{fig/figexp2}
+\caption{End-to-end recovery latency of a single failure event across GPT-3 1.3B, 2.7B, and 6.7B models. Results for Oobleck are shown only where online recovery succeeds.}
+\label{fig:recovery_latency}
+\vspace{-10pt}
+\end{figure}
+
+\subsection{Ablation Study}
+
+\subsubsection{Recovery Cost Breakdown}
+To examine how recovery time is distributed, we conduct an ablation study on GPT-3 2.7B under a failure-free interval of 15 minutes. We first decompose the recovery cost of the stop-and-restart baseline and then compare it with that of SOFT.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{fig/figexp3}
+\caption{Recovery and overhead analysis of SOFT. (a) Recovery cost breakdown under stop-and-restart and SOFT. (b) Impact of asynchronous recovery on recovery time.}
+\label{fig:recovery_ablation}
+\vspace{-15pt}
+\end{figure}
+
+Figure~\ref{fig:recovery_ablation}(a) shows that, in the stop-and-restart baseline, recovery time is dominated by restart-related overhead and rollback rather than checkpoint loading itself. More specifically, re-initialization takes about 20~s, including process termination and relaunch, runtime initialization, and NCCL communicator reconstruction, whereas rollback contributes about 40~s. By contrast, checkpoint loading accounts for only about 11~s. This breakdown indicates that, under this setting, end-to-end recovery latency is dominated by the restart-based recovery path rather than checkpoint I/O alone. Therefore, optimizing checkpoint I/O overhead alone would address only a limited share of the total recovery cost. By contrast, SOFT reduces end-to-end recovery time from about 75~s to about 15~s, yielding about a $5\times$ speedup. This improvement comes from system-level restructuring of the recovery path: instead of falling back to process restart and rollback, SOFT turns recovery into a shorter online transition.
+
+\subsubsection{Impact of Asynchronous Recovery}
+We next isolate the effect of asynchronous recovery in SOFT. Figure~\ref{fig:recovery_ablation}(b) shows that online recovery alone already removes most of the overhead of the baseline. On top of this, asynchronous recovery further reduces recovery time from 23.51~s to 15.19~s, saving another 8.32~s, or 35.4\% relative to the online-only version. This result indicates that online recovery provides the main structural benefit by removing restart and rollback from the critical path, while asynchronous recovery further shortens the remaining blocking portion by overlapping part of state migration with ongoing execution. Taken together, Figure~\ref{fig:recovery_ablation}(a) and Figure~\ref{fig:recovery_ablation}(b) show that the recovery advantage of SOFT comes from two complementary levels: online recovery removes the dominant restart-based overhead, and asynchronous recovery further compresses the residual recovery path.
+
+\subsubsection{Failure-Free Overhead of MAT}
+
+
+\begin{table}[t]
+\caption{Failure-free step-time overhead of MAT.}
+\label{tab:mat_overhead}
+\centering
+\small
+\setlength{\tabcolsep}{8pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}c|c|c@{}}
+\toprule
+\textbf{Model} & \textbf{2.7B} & \textbf{6.7B} \\
+\midrule
+\textbf{SOFT(w/o MAT) Step Time (ms)} & 7637.5 & 11643.1 \\
+\textbf{SOFT(with MAT) Step Time (ms)}      & 7773.0 & 11685.0 \\
+\textbf{Overhead}                & +1.77\% & +0.36\% \\
+\bottomrule
+\end{tabular*}
+\renewcommand{\arraystretch}{1.0}
+\vspace{-10pt}
+\end{table}
+
+To quantify the failure-free overhead of Manager-Agent-Trainer (MAT), we measure the cost introduced by its fault-tolerance architecture during normal training. Table~\ref{tab:mat_overhead} shows that this overhead is negligible: step time increases by 1.77\% for GPT-3 2.7B and by 0.36\% for GPT-3 6.7B. The smaller overhead at the larger model scale suggests that MAT mainly introduces a small fixed control-plane cost, which is amortized as per-step computation increases. We also measure GPU memory usage and heartbeat traffic. MAT does not increase GPU memory usage, and heartbeat traffic remains below 1~KB/s per node, which is negligible relative to normal training communication. Overall, these results show that MAT provides fault-tolerance support at minimal cost during failure-free training.
+
+\subsection{Scalability of Reconfiguration Planning Latency}
+\label{sec:scalability}
+
+To study SOFT at scales beyond our end-to-end experiments, we isolate reconfiguration planning and measure the latency of the CPU-side control-plane planner across model and cluster scales, since full training runs at such scales are impractical under our resource and cost constraints. The evaluation covers six model scales, from 1B to 175B parameters, on clusters ranging from 8 to 1,024 GPUs. For each model, we keep the deployment pipeline parallelism fixed and scale the cluster by increasing data parallelism.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig/figexp4}
+\caption{Scalability of reconfiguration planning overhead across model and cluster scales.}
+\label{fig:reconfig_scaling}
+\vspace{-10pt}
+\end{figure}
+
+Figure~\ref{fig:reconfig_scaling} shows that topology computation grows approximately linearly with the number of GPUs while remaining negligible in absolute terms, increasing from 0.06~ms on 8 GPUs to only 3.04~ms on 1,024 GPUs. By contrast, the cost of migration planning is largely insensitive to total cluster size: across all evaluated configurations, the median per-rank planning time remains within 0.7--1.9~ms. This behavior follows from the distributed planner design of SOFT, in which each rank plans only for the layers owned by its local pipeline stage, so the planning cost depends primarily on local partition size rather than global cluster size. The modest variation across models mainly reflects differences in local layer count and hidden dimension. Overall, these results show that the planning component of SOFT reconfiguration remains lightweight even at large scale and adds only negligible control-plane delay to the overall recovery process.
+\subsection{Discussion}
+Our end-to-end evaluation currently focuses on the DP$\times$PP setting and does not yet extend to larger TP-enabled deployments, because the current prototype does not support tensor parallelism in the online reconfiguration and recovery path. This limitation reflects the current implementation scope rather than a fundamental constraint of the SOFT design. At a high level, SOFT is built around the principle of localizing both fault impact and recovery scope, rather than around assumptions specific to a particular training framework. Extending SOFT to TP would require incorporating TP-specific constraints on intra-layer sharding, collective communication, and state reconstruction into the same planning and switching framework. We therefore view TP support, together with evaluation at larger TP-enabled scale, as important future work rather than as a barrier to the broader applicability of SOFT.
+
+
+\section{Conclusion}
+This paper presents SOFT, a fault-tolerant training system for large-scale LLM training that converts localized GPU failures from job-wide restart events into bounded online recovery. By integrating elastic heterogeneous pipelines, in-process topology hot switching, and two-stage asynchronous recovery, SOFT preserves forward progress on healthy replicas, reconstructs execution over surviving pipelines, and confines recovery to the affected region, thereby avoiding cluster-wide disruption. Under periodic failures, SOFT consistently achieves the highest end-to-end throughput, improving throughput by 1.16--1.84$\times$ over Megatron-LM and by 1.26--1.96$\times$ over Oobleck. These results show that localized online recovery is a practical approach for sustaining throughput in ultra-scale LLM training. More broadly, SOFT points to a new systems direction for HPC-scale LLM fault tolerance by replacing job-wide restart semantics with localized online recovery under hybrid parallelism. This shift broadens the design space of resilient large-scale training systems and provides a foundation for efficient training at future scale.
+
+\bibliographystyle{IEEEtran}
+\bibliography{ref}
+
+\end{document}

@@ -1,0 +1,4 @@
+---
+alwaysApply: true
+---
+When generating code, produce at most one document per request and write it in the most concise form.
